@@ -158,6 +158,9 @@ export function provisionRepositories(
 				!options.replace &&
 				existing.path !== managedRepositoryPath(root, repository)
 			) {
+				// The folder stays; the Project follows Takonaut, so a moved
+				// repository is linked to its new Project.
+				bindings[repository.id] = { ...existing, projectId: project.id };
 				result = { ...base, path: existing.path, status: "kept" };
 			} else {
 				try {

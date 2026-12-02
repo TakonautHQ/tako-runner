@@ -123,6 +123,7 @@ import {
 	runSupervisedWorker,
 } from "./runner-supervisor";
 import type { RunnerSetupCatalog } from "./runner-setup";
+import { runRelinkIfRequested } from "./runner-relink";
 
 export { RunnerSupervisionError } from "./runner-supervisor";
 
@@ -418,6 +419,17 @@ export interface RunnerRepositoryBinding {
 	projectId: string;
 	path: string;
 	trustedNative?: boolean;
+}
+
+/** What a re-link did, as reported to Takonaut. */
+export interface RelinkReport {
+	status: "updated" | "unchanged" | "failed";
+	repositories: {
+		repository_id: string;
+		from_project_id: string;
+		to_project_id: string;
+	}[];
+	reason?: string;
 }
 
 export interface RunnerSigningKey {
@@ -942,6 +954,26 @@ export function loadRunnerDaemonConfig(
 	});
 }
 
+/**
+ * Write new repository bindings into runner.json and change nothing else.
+ * The file as it was is kept in runner.json.bak first.
+ */
+export function saveRunnerRepositoryBindings(
+	bindings: Record<string, RunnerRepositoryBinding>,
+	paths: RunnerConfigPaths = defaultRunnerConfigPaths(),
+): void {
+	const publicConfig = readJsonSecure<RunnerPublicConfig>(paths.configPath);
+	for (const [repositoryId, binding] of Object.entries(bindings)) {
+		if (!repositoryId || !binding.projectId || !isAbsolute(binding.path)) {
+			throw new Error(
+				"Runner repository bindings require repository ID, Project ID, and an absolute path",
+			);
+		}
+	}
+	writeJsonSecure(`${paths.configPath}.bak`, publicConfig);
+	writeJsonSecure(paths.configPath, { ...publicConfig, repositoryBindings: bindings });
+}
+
 /** One readable line from an error body: JSON detail, HTML title, or text. */
 /** A non-2xx answer from the Takonaut Runner API, with its HTTP status. */
 export class RunnerApiError extends Error {
@@ -1005,6 +1037,10 @@ export class RunnerApiClient implements RunnerApi, ControlApi {
 	private readonly requestTimeoutMs: number;
 	/** False once a Takonaut too old for sealed secrets refused the key. */
 	private sendSealingKey = true;
+	/** False once a Takonaut too old for re-link refused repository_bindings. */
+	private sendRepositoryBindings = true;
+	/** False once a Takonaut too old for re-link answered 404. */
+	private relinkSupported = true;
 
 	constructor(
 		private readonly config: RunnerDaemonConfig,
@@ -1134,6 +1170,13 @@ export class RunnerApiClient implements RunnerApi, ControlApi {
 						: ["git.detached_worktree"],
 			}));
 		const sealing = this.sendSealingKey ? safeSealingPublicKey() : undefined;
+		// The Project each repository is linked to here; Takonaut flags links out of date.
+		const repositoryBindings = Object.entries(this.config.repositoryBindings)
+			.sort(([a], [b]) => a.localeCompare(b))
+			.map(([repositoryId, binding]) => ({
+				repository_id: repositoryId,
+				project_id: binding.projectId,
+			}));
 		const send = (sealingKey: string | undefined) => this.request(
 			"/api/runner/capabilities",
 			this.config.credential,
@@ -1157,6 +1200,7 @@ export class RunnerApiClient implements RunnerApi, ControlApi {
 					...extra,
 				],
 				repository_capabilities: repositoryCapabilities,
+				...(this.sendRepositoryBindings ? { repository_bindings: repositoryBindings } : {}),
 				// Secrets typed in the browser are sealed to this key; only this machine opens them.
 				...(sealingKey ? { sealing_public_key: sealingKey } : {}),
 				signing_key: this.config.signingKey
@@ -1170,13 +1214,24 @@ export class RunnerApiClient implements RunnerApi, ControlApi {
 			"PUT",
 		);
 		let result: unknown;
-		try {
-			result = await send(sealing);
-		} catch (error) {
-			// A Takonaut older than sealed secrets refuses the unknown field; advertise without it.
-			if (!sealing || !/422/.test(String(error)) || !/sealing_public_key/.test(String(error))) throw error;
-			this.sendSealingKey = false;
-			result = await send(undefined);
+		let sealingKey = sealing;
+		for (;;) {
+			try {
+				result = await send(sealingKey);
+				break;
+			} catch (error) {
+				const text = String(error);
+				if (!/422/.test(text)) throw error;
+				// A Takonaut older than a field refuses it; advertise without it.
+				if (sealingKey && /sealing_public_key/.test(text)) {
+					this.sendSealingKey = false;
+					sealingKey = undefined;
+				} else if (this.sendRepositoryBindings && /repository_bindings/.test(text)) {
+					this.sendRepositoryBindings = false;
+				} else {
+					throw error;
+				}
+			}
 		}
 		this.advertisedModels = [...modelList].sort();
 		return result;
@@ -1303,6 +1358,38 @@ export class RunnerApiClient implements RunnerApi, ControlApi {
 			`/api/runner/tool-tries/${encodeURIComponent(tryId)}/result`,
 			this.config.credential,
 			result,
+		);
+	}
+
+	/**
+	 * True when a person asked this Runner to re-link its repositories.
+	 * False when not, and from a Takonaut too old to ask (404).
+	 */
+	async relinkRequested(): Promise<boolean> {
+		if (!this.relinkSupported) return false;
+		try {
+			const pending = await this.request<{ requested?: boolean }>(
+				"/api/runner/relink",
+				this.config.credential,
+				undefined,
+				"GET",
+			);
+			return pending?.requested === true;
+		} catch (error) {
+			if (error instanceof RunnerApiError && error.status === 404) {
+				this.relinkSupported = false;
+				return false;
+			}
+			throw error;
+		}
+	}
+
+	/** Report what a re-link did; Takonaut clears the request. */
+	reportRelink(result: RelinkReport): Promise<unknown> {
+		return this.request(
+			"/api/runner/relink/result",
+			this.config.credential,
+			result as unknown as Record<string, unknown>,
 		);
 	}
 
@@ -3707,8 +3794,11 @@ export function resolveRunnerRepositoryRoot(
 			);
 		}
 		if (binding.projectId !== claim.project_id) {
+			const name = claim.repository?.owner && claim.repository?.name
+				? `${claim.repository.owner}/${claim.repository.name} (${claim.reviewed_repository_id})`
+				: claim.reviewed_repository_id;
 			throw new Error(
-				`Repository ${claim.reviewed_repository_id} is not bound to Project ${claim.project_id}`,
+				`Repository ${name} now belongs to Project ${claim.project_id}, but this Runner still links it to Project ${binding.projectId}. In Takonaut open Settings > Agents > Runners and click Re-link repositories, or run tako-runner repos sync.`,
 			);
 		}
 		return binding.path;
@@ -4049,6 +4139,10 @@ export async function runRunnerDaemon(
 		toolSyncIntervalMs?: number;
 		/** Model discovery for the control loop's model check; for tests. */
 		discoverModels?: () => Promise<{ capabilities: string[]; complete: boolean }>;
+		/** runner.json that a re-link rewrites; defaults to the standard paths. */
+		configPaths?: RunnerConfigPaths;
+		/** Least time between two checks for a re-link request. */
+		relinkCheckIntervalMs?: number;
 	} = {},
 ): Promise<void> {
 	const stopMarkerPath =
@@ -4070,6 +4164,23 @@ export async function runRunnerDaemon(
 		await api.advertiseCapabilities();
 		capabilitiesAdvertised = true;
 	};
+	const relinkEvery = options.relinkCheckIntervalMs ?? 15_000;
+	let lastRelinkCheck = Number.NEGATIVE_INFINITY;
+	// A person can ask in Takonaut to re-link repositories; look on check-in.
+	const relinkCheck = async () => {
+		// Only repository bindings carry a Project to re-link.
+		if (config.repositoryBindings === undefined) return;
+		if (Date.now() - lastRelinkCheck < relinkEvery) return;
+		lastRelinkCheck = Date.now();
+		try {
+			await runRelinkIfRequested(config, api, saveRunnerRepositoryBindings, {
+				paths: options.configPaths,
+				log,
+			});
+		} catch (error) {
+			log(`Re-link not checked: ${errorMessage(error)}`);
+		}
+	};
 	// One loop per local slot. The server's work slots enforce capacity too.
 	const slots = Math.max(1, Math.min(32, Math.floor(options.concurrency ?? 1)));
 	const stopAll = new AbortController();
@@ -4086,6 +4197,7 @@ export async function runRunnerDaemon(
 		while (!stopAll.signal.aborted) {
 			try {
 				await advertiseOnce();
+				if (slot === 0) await relinkCheck();
 				const worked =
 					(await runOnce(config, api, {
 						advertiseCapabilities: false,

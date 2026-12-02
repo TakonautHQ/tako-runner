@@ -129,6 +129,25 @@ describe("Runner-owned clones", () => {
 		expect(replaced.config.repositoryBindings?.r1.path).toBe(join(root, "Acme", "Api"));
 	});
 
+	it("gives a kept checkout the catalog's Project when its repository moved", () => {
+		const root = temp();
+		const { git, calls } = fakeGit();
+		const moved: RunnerDaemonConfig = {
+			...config,
+			repositoryBindings: {
+				r1: { projectId: "old-project", path: "/dev/checkout", trustedNative: false },
+			},
+		};
+		const { config: next, results } = provisionRepositories(moved, catalog, { root, git });
+		expect(results[0]).toMatchObject({ status: "kept", projectId: "p1", path: "/dev/checkout" });
+		expect(next.repositoryBindings?.r1).toEqual({
+			projectId: "p1",
+			path: "/dev/checkout",
+			trustedNative: false,
+		});
+		expect(calls.some((c) => c.includes("/dev/checkout"))).toBe(false);
+	});
+
 	it("refuses to adopt a directory cloned from another repository", () => {
 		const root = temp();
 		const path = join(root, "Acme", "Api");

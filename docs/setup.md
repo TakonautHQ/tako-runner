@@ -84,6 +84,23 @@ It checks every 5 minutes. To report at once, run
 The Runner runs as many Runs at the same time as the capacity set in
 Takonaut. Each analysis stops after 20 minutes by default.
 
+## Re-link repositories
+
+`runner.json` links each repository to a Project. When a repository moves to
+another Project in Takonaut, the link goes out of date and the Runner refuses
+its jobs with "Repository … now belongs to Project …".
+
+To fix it, do one of these:
+
+- In Takonaut, open Settings > Agents > Runners and click
+  **Re-link repositories** on the Runner. The Runner checks for the request
+  at most every 15 seconds while it runs.
+- On the machine, run `tako-runner repos sync`.
+
+A re-link changes only `projectId`. It keeps each path and `trustedNative`,
+does not clone and does not add repositories. The Runner keeps the old file as
+`runner.json.bak`, then reports the result to Takonaut.
+
 ## Configuration files
 
 | File | Contents |
