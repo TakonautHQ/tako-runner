@@ -42,8 +42,8 @@ describe("standalone package", () => {
 		});
 	});
 
-	it("publishes the Runner that re-links its repositories as v0.13.0", () => {
-		expect(pkg.version).toBe("0.13.0");
+	it("publishes the Runner whose Planner turns always send their takonaut-grill block as v0.13.1", () => {
+		expect(pkg.version).toBe("0.13.1");
 	});
 
 	it("accepts machine credentials only through the environment", () => {

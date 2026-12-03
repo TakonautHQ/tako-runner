@@ -103,6 +103,22 @@ The Runner runs Planner turns from Planning Studio. These Runs have mode
 - The prompt marks untrusted text as data. This includes the instruction,
   the ADRs in force and the session context.
 
+Some turns need a `takonaut-grill` block: the opening brief, a round, a round
+summary and a clarify answer. Takonaut asks for the block in the turn's
+instruction and reads it from the Run's result. For these turns (Tako Runner
+0.13.1 and later):
+
+1. The Runner tells the Planner that the block replaces the Required output
+   in the Agent instructions, and that the final message must end with it.
+2. If the final message has no complete block, the Runner takes the last
+   block from an earlier message of the same turn.
+3. If no message of the turn has a block, the Runner asks once more in the
+   same session: "Your reply has no takonaut-grill block. Reply with only
+   that block, in the form asked." It adds the block of that reply after the
+   answer.
+4. If that reply has no block either, the result is the answer alone.
+   Takonaut then fails the turn with "it has no takonaut-grill block".
+
 The Runner keeps the Pi session of a Grill session warm between turns, one
 session for each member who asks.
 

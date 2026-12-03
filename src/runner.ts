@@ -59,13 +59,16 @@ import { loadTicketImages } from "./ticket-images";
 import { type ChatTurn, chatPrompt, pruneChats, throttle, warmSession } from "./chat";
 import {
 	type AdrSnapshot,
+	GRILL_BLOCK_RETRY_PROMPT,
 	grillPromptSection,
 	grillSoFarSection,
 	hostedPlanningSession,
+	needsGrillBlock,
 	planningPrompt,
 	prunePlanningSessions,
 	requireHostedModel,
 	warmPlanningSession,
+	withGrillBlock,
 } from "./planning";
 import { claimMockupJob, mockupPrompt } from "./mockup";
 import { checkFields, fieldsPrompt, outputFields } from "./output-fields";
@@ -3504,6 +3507,8 @@ export async function runPiAnalysis(
 			plainRun && attachment
 				? await loadTicketImages(claim.trigger_payload, (id) => attachment(claim.run_id, claim.run_token, id))
 				: { images: [], section: "" };
+		// This turn's messages start here (a warm session holds earlier turns).
+		const turnStart = session.messages.length;
 		await session.prompt(
 			claim.resume
 				? resumePrompt(claim.resume)
@@ -3554,12 +3559,39 @@ export async function runPiAnalysis(
 				last?.errorMessage ?? "Pi did not produce a final response",
 			);
 		}
-		const outputMarkdown = last.content
+		let outputMarkdown = last.content
 			.filter((part) => part.type === "text")
 			.map((part) => part.text)
 			.join("")
 			.trim();
 		if (!outputMarkdown) throw new Error("Pi returned an empty result");
+		if (planningTurn && needsGrillBlock(planningTurn.instruction)) {
+			// Takonaut reads the turn's takonaut-grill block from the output; one retry.
+			const textOf = (message: (typeof assistantMessages)[number]) =>
+				message.content
+					.filter((part) => part.type === "text")
+					.map((part) => (part as { text: string }).text)
+					.join("");
+			const earlierTexts = session.messages
+				.slice(turnStart)
+				.filter((message) => message.role === "assistant")
+				.slice(0, -1)
+				.map(textOf);
+			outputMarkdown = await withGrillBlock(outputMarkdown, earlierTexts, async () => {
+				signal?.throwIfAborted();
+				try {
+					await session.prompt(GRILL_BLOCK_RETRY_PROMPT);
+				} catch (error) {
+					if (signal?.aborted || stoppedBy) throw error;
+					console.error(`Planner block retry failed: ${errorMessage(error)}`);
+					return null;
+				}
+				if (stoppedBy) throw new Error(stoppedBy);
+				const reply = session.messages.filter((message) => message.role === "assistant").at(-1);
+				if (!reply || reply === last || reply.stopReason === "error" || reply.stopReason === "aborted") return null;
+				return textOf(reply);
+			});
+		}
 		// Output fields: ask for them as JSON after the answer; one retry.
 		const fields = outputFields(claim.definition_snapshot.agent_profile_snapshot);
 		let structuredOutput: Record<string, unknown> | undefined;

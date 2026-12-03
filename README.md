@@ -144,14 +144,16 @@ All files are in `~/.takonaut/` and only the owner can read them.
    file to support. The bundle does not contain credentials, source code, Pi
    transcripts, tool output or absolute local paths.
 
-## What's new in 0.13.0
+## What's new in 0.13.1
 
-Re-link repositories. When a repository moves to another Project in
-Takonaut, click **Re-link repositories** on the Runner in Settings > Agents >
-Runners. The Runner sets each bound repository's Project from Takonaut at its
-next check-in, keeps `runner.json.bak` and reports the result. It changes no
-path and adds no repository. `tako-runner repos sync` now also fixes the
-Project of a repository in your own folder. See [Setup](docs/setup.md).
+Planner turns that need a `takonaut-grill` block (the opening brief, a
+round, a round summary or a clarify answer) send the block. Before, the
+Runner sent only the Planner's last message, and the Planner followed the
+Required output in its Agent instructions. Then Takonaut failed the turn
+with "it has no takonaut-grill block". Now the Runner tells the Planner that
+the block replaces the Required output. If the last message has no block, it
+takes the block from an earlier message of the turn, or asks once more. See
+[Runs](docs/runs.md).
 
 ## Documentation
 
